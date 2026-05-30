@@ -1,0 +1,244 @@
+# MSH DW/BI — Task breakdown theo batch (đồng bộ PRD v1.1)
+# ETL stack: Python (pandas, pyodbc/SQLAlchemy) thay SSIS
+
+project:
+  name: MSH Financial DW/BI
+  prd: docs/PRD_MSH_DW_BI.md
+  data_source:
+    years: "2020-2024"
+    files: 5
+    sheets: 15
+    path: config/data
+    sheets_per_file:
+      - Cân đối kế toán
+      - Kết quả hoạt động kinh doanh
+      - Lưu chuyển tiền tệ
+  stack:
+    etl: Python 3.11+, pandas, openpyxl, pyodbc, SQLAlchemy
+    orchestration: Apache Airflow (hoặc cron)
+    dw: SQL Server
+    bi: Power BI
+    notify: Slack Incoming Webhook
+
+batches:
+  - id: BATCH-01
+    name: "Chuẩn bị & Thiết kế"
+    phase: planning
+    owner: BA / Data Architect
+    tasks:
+      - id: T-01-01
+        title: Xác định câu hỏi nghiệp vụ & KPI
+        description: >
+          Làm rõ chỉ số ROE, ROA, dòng tiền, quy mô TS/VCSH qua 2020-2024;
+          sign-off với CFO.
+        estimate_hours: 4
+        depends_on: []
+      - id: T-01-02
+        title: Thiết kế kiến trúc 4 tầng (Excel → Python → SQL → PBI)
+        description: >
+          Sơ đồ luồng, chọn Python thay SSIS, định nghĩa folder repo và env.
+        estimate_hours: 3
+        depends_on: [T-01-01]
+      - id: T-01-03
+        title: Thiết kế Star Schema & ERD
+        description: >
+          Dim_Date, Dim_Account, Dim_Statement_Type, Fact_Financial_Snapshot;
+          quan hệ FK.
+        estimate_hours: 6
+        depends_on: [T-01-02]
+      - id: T-01-04
+        title: Data Dictionary & mapping tên khoản mục
+        description: >
+          Bảng kiểu dữ liệu, ràng buộc; file mapping tên account xuyên 5 năm.
+        estimate_hours: 4
+        depends_on: [T-01-03]
+      - id: T-01-05
+        title: Setup môi trường dev (Python venv, SQL, VS Code)
+        description: >
+          requirements.txt, .env.example, kết nối thử SQL Server.
+        estimate_hours: 2
+        depends_on: [T-01-02]
+
+  - id: BATCH-02
+    name: "Data Warehouse — SQL Server"
+    phase: dw
+    owner: DBA / Data Engineer
+    tasks:
+      - id: T-02-01
+        title: Tạo database MSH_Financial_DW
+        description: Chạy script khởi tạo DB trên SQL Server.
+        estimate_hours: 1
+        depends_on: [T-01-03]
+      - id: T-02-02
+        title: DDL bảng Dim & Fact
+        description: >
+          Dim_Account, Dim_Statement_Type, Dim_Date, Fact_Financial_Snapshot
+          theo MSH_FINANCIAL_DW.sql.
+        estimate_hours: 3
+        depends_on: [T-02-01]
+      - id: T-02-03
+        title: PK, FK, constraints
+        description: Ràng buộc tham chiếu; NOCHECK tạm nếu cần staging.
+        estimate_hours: 2
+        depends_on: [T-02-02]
+      - id: T-02-04
+        title: Index & script kiểm tra chất lượng
+        description: >
+          Index Date_Key, Account_Key; query orphan, duplicate, row count.
+        estimate_hours: 2
+        depends_on: [T-02-03]
+
+  - id: BATCH-03
+    name: "ETL Python — Extract"
+    phase: etl_extract
+    owner: Data Engineer
+    tasks:
+      - id: T-03-01
+        title: Module extract.py — đọc Excel
+        description: >
+          pd.read_excel cho 15 sheet; config path; log metadata sheet.
+        estimate_hours: 4
+        depends_on: [T-01-05, T-02-02]
+      - id: T-03-02
+        title: Quét đa file/năm (thay Foreach SSIS)
+        description: >
+          pathlib glob 5 file BCTC (2020-2024); gắn nhãn year, statement_type.
+        estimate_hours: 3
+        depends_on: [T-03-01]
+      - id: T-03-03
+        title: Staging area (Parquet/CSV tùy chọn)
+        description: Lưu raw extract để debug và tái chạy transform.
+        estimate_hours: 2
+        depends_on: [T-03-01]
+
+  - id: BATCH-04
+    name: "ETL Python — Transform"
+    phase: etl_transform
+    owner: Data Engineer
+    tasks:
+      - id: T-04-01
+        title: Unpivot — pd.melt
+        description: Chuyển cột năm ngang → year + amount dọc.
+        estimate_hours: 4
+        depends_on: [T-03-02]
+      - id: T-04-02
+        title: Làm sạch dữ liệu
+        description: dropna, loại header/tổng phụ; chuẩn hóa Unicode tên TK.
+        estimate_hours: 4
+        depends_on: [T-04-01]
+      - id: T-04-03
+        title: Ép kiểu & chuẩn hóa Amount
+        description: decimal(19,4); xử lý dấu Report_Sign nếu cần.
+        estimate_hours: 2
+        depends_on: [T-04-02]
+      - id: T-04-04
+        title: Surrogate key lookup — df.merge
+        description: >
+          Merge Dim_Account, Dim_Date, Dim_Statement_Type;
+          queue dòng lookup fail.
+        estimate_hours: 6
+        depends_on: [T-04-03, T-02-04]
+
+  - id: BATCH-05
+    name: "ETL Python — Load & Orchestration"
+    phase: etl_load
+    owner: Data Engineer
+    tasks:
+      - id: T-05-01
+        title: load.py — nạp Dimension
+        description: to_sql / bulk insert Dim_Date, Dim_Account, Dim_Statement.
+        estimate_hours: 4
+        depends_on: [T-04-04]
+      - id: T-05-02
+        title: load.py — nạp Fact_Financial_Snapshot
+        description: Load sau Dim; batch 10k rows; identity Snapshot_ID.
+        estimate_hours: 4
+        depends_on: [T-05-01]
+      - id: T-05-03
+        title: Error handling & etl_error_log
+        description: >
+          Ghi dòng lỗi CSV/SQL; pipeline không crash; Slack on failure.
+        estimate_hours: 3
+        depends_on: [T-05-02]
+      - id: T-05-04
+        title: Airflow DAG hoặc run_pipeline.py
+        description: >
+          Thứ tự Extract → Transform → Load Dim → Load Fact;
+          schedule monthly.
+        estimate_hours: 6
+        depends_on: [T-05-03]
+
+  - id: BATCH-06
+    name: "Power BI — Modeling & DAX"
+    phase: bi_model
+    owner: BI Analyst
+    tasks:
+      - id: T-06-01
+        title: Kết nối SQL Server & import bảng
+        description: Get Data → MSH_Financial_DW; 4 bảng chính.
+        estimate_hours: 2
+        depends_on: [T-05-02]
+      - id: T-06-02
+        title: Relationships Star Schema trong PBI
+        description: 1:N từ Dim → Fact trên Date_Key, Account_Key, Statement_Key.
+        estimate_hours: 2
+        depends_on: [T-06-01]
+      - id: T-06-03
+        title: Measures DAX cốt lõi
+        description: >
+          LNST, VCSH, Tổng TS, ROE, ROA, ROS, dòng tiền, hệ số thanh toán.
+        estimate_hours: 8
+        depends_on: [T-06-02]
+
+  - id: BATCH-07
+    name: "Power BI — Dashboards"
+    phase: bi_viz
+    owner: BI Analyst
+    tasks:
+      - id: T-07-01
+        title: Dashboard Tổng quan quy mô & cấu trúc
+        description: Card KPI, stacked column Nợ vs VCSH, slicer năm.
+        estimate_hours: 6
+        depends_on: [T-06-03]
+      - id: T-07-02
+        title: Dashboard Hiệu quả sinh lời
+        description: Line ROS/ROA/ROE; waterfall LN.
+        estimate_hours: 6
+        depends_on: [T-06-03]
+      - id: T-07-03
+        title: Dashboard Dòng tiền & thanh toán
+        description: Combo LCTT; gauge thanh toán hiện hành; cảnh báo âm HĐKD.
+        estimate_hours: 6
+        depends_on: [T-06-03]
+      - id: T-07-04
+        title: "(Tùy chọn) Dashboard Chính sách & Tăng trưởng"
+        description: DuPont, trend doanh thu, VLC.
+        estimate_hours: 8
+        depends_on: [T-06-03]
+
+  - id: BATCH-08
+    name: "Kiểm thử, UAT & Roadmap"
+    phase: qa
+    owner: QA / PM
+    tasks:
+      - id: T-08-01
+        title: Đối chiếu số liệu DW vs Excel gốc
+        description: Mẫu ≥ 5 chỉ tiêu/năm; báo cáo chênh lệch.
+        estimate_hours: 6
+        depends_on: [T-05-02, T-07-01]
+      - id: T-08-02
+        title: UAT với CFO / Kế toán
+        description: Checklist dashboard; ghi nhận feedback.
+        estimate_hours: 4
+        depends_on: [T-07-03]
+      - id: T-08-03
+        title: Tài liệu vận hành & handover
+        description: README ETL, lịch Airflow, hướng dẫn refresh PBI.
+        estimate_hours: 4
+        depends_on: [T-05-04]
+      - id: T-08-04
+        title: Roadmap AI Agent & Reverse ETL (v2)
+        description: >
+          Ghi use case anomaly, what-if, predictive cashflow — không triển khai v1.
+        estimate_hours: 2
+        depends_on: [T-08-02]
